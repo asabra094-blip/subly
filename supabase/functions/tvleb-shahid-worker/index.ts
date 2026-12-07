@@ -3,7 +3,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
 const PROVIDER = "tvleb_shahid";
 const SECRET_NAME = "subly_shahid_worker_secret";
-const DEFAULT_BASE_URL = "https://shahid.tvleb.com";
+const DEFAULT_BASE_URL = "https://reseller.tvleb.net/v1";
 const MAX_PENDING_BATCH = 15;
 const BASELINE_PAGE_SIZE = 50;
 const BASELINE_MAX_PAGES = 10;
@@ -36,7 +36,7 @@ const profileFingerprint = (supplierId: unknown, row: any) =>
 
 function supplierErrorMessage(body: any, fallback = "Supplier request failed") {
   const parts: string[] = [];
-  const top = String(body?.message || "").trim();
+  const top = String(body?.error?.code || body?.message || "").trim();
   if (top) parts.push(top);
   if (Array.isArray(body?.data)) {
     for (const item of body.data) {
@@ -71,22 +71,20 @@ async function supplierConfig(service: any) {
   return data || { provider: PROVIDER, base_url: DEFAULT_BASE_URL, enabled: false, live_purchase_enabled: false };
 }
 
-async function supplierApiKey(service: any) {
-  const { data, error } = await service.rpc("get_tvleb_shahid_api_key");
-  if (error) throw error;
-  return String(data || "").trim();
+async function supplierApiKey(_service: any) {
+  return String(Deno.env.get("TVLEB_RESELLER_API_KEY") || "").trim();
 }
 
 type SupplierResult = { status: number | null; body: any; networkError: boolean; error: string | null };
-async function supplierRequest(baseUrl: string, apiKey: string, method: "GET" | "POST", path: string, body?: Record<string, unknown>, timeoutMs = 12000): Promise<SupplierResult> {
+async function supplierRequest(baseUrl: string, apiKey: string, method: "GET" | "POST", path: string, body?: Record<string, unknown>, timeoutMs = 12000, idempotencyKey?: string): Promise<SupplierResult> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     let response: Response;
     try {
-      response = await fetch(`${baseUrl.replace(/\/$/, "")}${path}`, {
+      response = await fetch(`${DEFAULT_BASE_URL}${path}`, {
         method,
-        headers: { "x-api-key": apiKey, accept: "application/json", ...(method === "POST" ? { "content-type": "application/json" } : {}) },
+        headers: { "Authorization": `Bearer ${apiKey}`, ...(idempotencyKey ? {"Idempotency-Key": idempotencyKey} : {}), accept: "application/json", ...(method === "POST" ? { "content-type": "application/json" } : {}) },
         body: method === "POST" ? JSON.stringify(body || {}) : undefined,
         signal: controller.signal,
       });
@@ -220,37 +218,16 @@ async function deliverProfile(service: any, orderId: string, supplierId: string,
 }
 
 async function resolveAfterPurchase(service: any, baseUrl: string, apiKey: string, orderId: string, supplierId: string, customerPhone: string, isFull: boolean, supplierPrice: number | null, metadata: any) {
-  const result = await supplierRequest(baseUrl, apiKey, "GET", `/api/v1/shahid/subscription/${encodeURIComponent(supplierId)}`);
-  if (result.networkError || result.status === null) {
-    await recordPoll(service, orderId, "pending", null, null, null, shortMessage(result.error), 60);
-    return { delivered: false, pending: true, reason: "status_check_network_error" };
+  if(metadata?.apiVersion!=="reseller-v1" || !metadata.planSlug) { await recordPoll(service,orderId,"pending",null,null,null,"Legacy supplier link requires manual reconciliation",300); return {delivered:false,pending:true}; }
+  const result=await supplierRequest(baseUrl,apiKey,"GET","/orders/"+encodeURIComponent(supplierId));
+  const order=result.body?.data;
+  if(result.status!==200||order?.id!==supplierId||order?.service!=="shahid"||order?.planSlug!==metadata.planSlug||order?.status!=="delivered"){
+    await recordPoll(service,orderId,"pending",result.status,null,null,order?.status==="failed"?"Supplier failed; admin refund reconciliation required":"Supplier pending or unverified",60);
+    if(order?.status==="failed"||order?.error?.code==="refund_pending") await addIncident(service,orderId,"critical","supplier_reconciliation_required","Supplier failure/refund requires admin verification.",{supplierId});
+    return {delivered:false,pending:true};
   }
-  if (result.status !== 200 || result.body?.success !== true || !Array.isArray(result.body?.data)) {
-    await recordPoll(service, orderId, "pending", result.status, null, null, supplierErrorMessage(result.body, result.error || `Status check returned ${result.status}`), result.status === 429 ? 120 : 60);
-    return { delivered: false, pending: true, reason: "status_check_not_ready" };
-  }
-  const choice = chooseCustomerProfile(result.body.data, customerPhone, supplierId, metadata, isFull);
-  const matched = choice.match;
-  if (!matched) {
-    await recordPoll(service, orderId, "pending", result.status, null, null, choice.reason, 60);
-    return { delivered: false, pending: true, reason: choice.reason };
-  }
-  const status = String(matched?.status || "pending").toLowerCase();
-  const expiryAt = validFutureIso(matched?.expiryDate);
-  if (status === "expired") {
-    await recordPoll(service, orderId, "expired", result.status, matched?.profileName || null, expiryAt, "Fresh supplier purchase returned expired", 300);
-    await addIncident(service, orderId, "critical", "fresh_purchase_expired", "Supplier returned an expired Shahid subscription after a confirmed purchase.");
-    return { delivered: false, pending: false, reason: "supplier_returned_expired" };
-  }
-  if (status !== "active" && status !== "near_expiry") {
-    await recordPoll(service, orderId, "pending", result.status, matched?.profileName || null, expiryAt, null, 60);
-    return { delivered: false, pending: true, reason: "supplier_pending" };
-  }
-  const delivery = await deliverProfile(service, orderId, supplierId, isFull, matched, supplierPrice);
-  if (!delivery.delivered) {
-    await recordPoll(service, orderId, "pending", result.status, matched?.profileName || null, expiryAt, delivery.reason, 60);
-    return { delivered: false, pending: true, reason: delivery.reason };
-  }
+  const delivery=await deliverProfile(service,orderId,supplierId,isFull,{...order.delivery,price:order.price},supplierPrice);
+  if(!delivery.delivered) await recordPoll(service,orderId,"pending",result.status,null,null,delivery.reason,60);
   return delivery;
 }
 
@@ -275,64 +252,44 @@ async function processOrder(service: any, orderId: string) {
   if (!firstName || !lastName) return safeRefund(service, orderId, "Reseller name is incomplete for the Shahid supplier", "reseller_name_required");
   if (!supplierTypeMonths(supplierType)) return safeRefund(service, orderId, `Unsupported Shahid mapping type: ${supplierType || "missing"}`, "invalid_supplier_mapping");
 
-  const typeResult = await supplierRequest(baseUrl, apiKey, "GET", "/api/v1/shahid/types");
-  if (typeResult.networkError || typeResult.status !== 200 || typeResult.body?.success !== true) return safeRefund(service, orderId, supplierErrorMessage(typeResult.body, typeResult.error || "Could not verify Shahid package before purchase"), "package_preflight_failed", typeResult.status);
-  const livePackage = packageFromTypes(typeResult.body, supplierType, isFull);
-  if (!livePackage) return safeRefund(service, orderId, "The selected Shahid package is not available from the supplier", "supplier_package_unavailable", typeResult.status);
-  if (!livePackage.sourceId) return safeRefund(service, orderId, "The supplier package has no typeId; purchase was blocked before spending balance", "supplier_type_id_missing", typeResult.status);
-  const liveSupplierCost = livePackage.price;
-  if (Number.isFinite(storedSupplierCost) && storedSupplierCost > 0 && liveSupplierCost > storedSupplierCost + 0.01) return safeRefund(service, orderId, `Supplier cost changed from ${storedSupplierCost.toFixed(2)} to ${liveSupplierCost.toFixed(2)}; purchase blocked`, "supplier_price_increased", typeResult.status);
-  if (Number.isFinite(resellerPrice) && liveSupplierCost > resellerPrice) return safeRefund(service, orderId, "Supplier cost is higher than the reseller sale price; purchase blocked", "negative_margin_blocked", typeResult.status);
-
-  const baseline = await captureProfileBaseline(baseUrl, apiKey, phone);
-  if (!baseline.ok) return safeRefund(service, orderId, baseline.message || "Could not capture a safe Shahid profile baseline before purchase", baseline.truncated ? "profile_baseline_too_large" : "profile_baseline_failed", baseline.status);
-
-  const prebuyMetadata = {
-    routing: "reseller_phone_fifo_v5",
-    resellerId: String(claim.resellerId || ""), resellerPhone: phone, orderNumber: Number(claim.orderNumber || 0) || null,
-    mappingType: supplierType, resolvedSupplierType: livePackage.apiType, resolvedSupplierTitle: livePackage.title,
-    resolvedSupplierPackageId: livePackage.sourceId, isFull, baselineCapturedAt: new Date().toISOString(), profileBaseline: baseline.rows,
-  };
-  const { error: prebuyError } = await service.rpc("store_tvleb_shahid_prebuy_context", { p_order_id: orderId, p_metadata: prebuyMetadata });
-  if (prebuyError) return safeRefund(service, orderId, `Could not store Shahid pre-purchase safety context: ${shortMessage(prebuyError.message)}`, "prebuy_context_store_failed");
-
-  const { error: startedError } = await service.rpc("mark_tvleb_shahid_purchase_started", { p_order_id: orderId });
-  if (startedError) throw startedError;
-
-  const buyPayload: Record<string, unknown> = { typeId: livePackage.sourceId, type: livePackage.apiType, customerPhone: phone, isFull, customerFirstName: firstName, customerLastName: lastName };
-  const purchase = await supplierRequest(baseUrl, apiKey, "POST", "/api/v1/shahid/buy", buyPayload, 15000);
-  if (purchase.networkError || purchase.status === null) {
-    await markAmbiguous(service, orderId, `Network result became ambiguous after Shahid purchase started: ${shortMessage(purchase.error)}`);
-    return { ok: false, ambiguous: true, automaticRetry: false };
+  const typeResult = await supplierRequest(baseUrl, apiKey, "GET", "/catalog?service=shahid");
+  if (typeResult.status !== 200 || !Array.isArray(typeResult.body?.data)) return safeRefund(service, orderId, "Catalog unavailable", "package_preflight_failed", typeResult.status);
+  const candidates = typeResult.body.data.filter((s:any)=>s.service==="shahid").flatMap((s:any)=>Array.isArray(s.plans)?s.plans:[]).filter((p:any)=>p.variant===(isFull?"full":"shared") && p.months===supplierTypeMonths(supplierType) && p.inStock===true && p.currency==="USD" && Array.isArray(p.inputs) && p.inputs.length===0 && typeof p.planSlug==="string" && typeof p.price==="number" && p.price>0);
+  if(candidates.length!==1) return safeRefund(service,orderId,"No uniquely identifiable available Shahid plan","supplier_package_unavailable");
+  const plan=candidates[0];
+  const quote=await supplierRequest(baseUrl,apiKey,"GET","/quotes?planSlug="+encodeURIComponent(plan.planSlug));
+  const q=quote.body?.data;
+  if(quote.status!==200 || q?.planSlug!==plan.planSlug || q?.currency!=="USD" || typeof q?.price!=="number" || q.price!==plan.price || typeof q.quoteId!=="string" || !validFutureIso(q.expiresAt)) return safeRefund(service,orderId,"Invalid or changed supplier quote","package_preflight_failed",quote.status);
+  const liveSupplierCost=q.price;
+  if(!Number.isFinite(storedSupplierCost)||storedSupplierCost<=0||liveSupplierCost>storedSupplierCost+0.01||!Number.isFinite(resellerPrice)||liveSupplierCost>resellerPrice) return safeRefund(service,orderId,"Supplier price exceeds approved cost or sale price","supplier_price_increased");
+  const balance=await supplierRequest(baseUrl,apiKey,"GET","/balance");
+  if(balance.status!==200 || balance.body?.data?.currency!=="USD" || typeof balance.body?.data?.balance!=="number" || balance.body.data.balance<liveSupplierCost) return safeRefund(service,orderId,"Supplier balance insufficient or unavailable","supplier_balance_preflight_failed",balance.status);
+  const buyPayload={planSlug:plan.planSlug,quoteId:q.quoteId,expectedPrice:liveSupplierCost,customer:{phone,firstName,lastName}};
+  const prebuyMetadata={apiVersion:"reseller-v1",planSlug:plan.planSlug,idempotencyKey:orderId,isFull,resellerPhone:phone,expectedPrice:liveSupplierCost};
+  const {error:prebuyError}=await service.rpc("store_tvleb_shahid_prebuy_context",{p_order_id:orderId,p_metadata:prebuyMetadata});
+  if(prebuyError) return safeRefund(service,orderId,"Could not persist purchase context","prebuy_context_store_failed");
+  const {error:startedError}=await service.rpc("mark_tvleb_shahid_purchase_started",{p_order_id:orderId});
+  if(startedError) throw startedError;
+  const purchase=await supplierRequest(baseUrl,apiKey,"POST","/orders",buyPayload,15000,orderId);
+  const purchased=purchase.body?.data;
+  const code=purchase.body?.error?.code;
+  if(purchased?.status==="failed" && purchased?.error?.refunded===true) return safeRefund(service,orderId,"Supplier confirmed refund","supplier_purchase_failed",purchase.status);
+  const definite:Record<string,number>={invalid_request:400,idempotency_key_required:400,invalid_api_key:401,insufficient_balance:402,scope_denied:403,spend_limit_exceeded:403,customer_not_found:403,region_not_allowed:403,plan_not_found:404,plan_unavailable:409,no_valid_price:409,price_changed:409};
+  if(!purchased && typeof code==="string" && definite[code]===purchase.status) return safeRefund(service,orderId,code,"supplier_rejected_purchase",purchase.status);
+  const supplierId=String(purchased?.id || "").trim();
+  if(![200,201,202].includes(purchase.status??0)||!supplierId||purchased.service!=="shahid"||purchased.planSlug!==plan.planSlug||!["processing","delivered"].includes(purchased.status)){
+    await markAmbiguous(service,orderId,"Unexpected or uncertain supplier result; reconcile manually",purchase.status);
+    return {ok:false,ambiguous:true,automaticRetry:false};
   }
-  if (purchase.status >= 500) {
-    await markAmbiguous(service, orderId, `Supplier returned HTTP ${purchase.status} after Shahid purchase started`, purchase.status);
-    return { ok: false, ambiguous: true, automaticRetry: false };
-  }
-  if ([400, 401, 403, 404, 429].includes(purchase.status)) return safeRefund(service, orderId, supplierErrorMessage(purchase.body, `Supplier rejected purchase with HTTP ${purchase.status}`), "supplier_rejected_purchase", purchase.status);
-  if (purchase.status < 200 || purchase.status >= 300) {
-    await markAmbiguous(service, orderId, `Unexpected HTTP ${purchase.status} after Shahid purchase started`, purchase.status);
-    return { ok: false, ambiguous: true, automaticRetry: false };
-  }
-  if (purchase.body?.success !== true) return safeRefund(service, orderId, supplierErrorMessage(purchase.body, "Supplier rejected Shahid purchase"), "supplier_purchase_failed", purchase.status);
-
-  const purchased = purchase.body?.data;
-  const supplierId = String(purchased?.id || "").trim();
-  if (!supplierId) {
-    await markAmbiguous(service, orderId, "Supplier returned success without a subscription ID", purchase.status);
-    return { ok: false, ambiguous: true, automaticRetry: false };
-  }
-  const supplierStatus = responseStatus(purchased);
-  const supplierPriceValue = Number(purchased?.price);
-  const supplierPrice = Number.isFinite(supplierPriceValue) ? supplierPriceValue : liveSupplierCost;
-  const supplierExpiry = validFutureIso(purchased?.expiryDate);
-  const profileName = String(purchased?.profileName || "").trim() || null;
-  const expectedEmail = String(purchased?.email || "").trim() || null;
-  const metadata = { ...prebuyMetadata, expectedProfileName: profileName, expectedEmail };
+  const supplierStatus=purchased.status==="delivered"?"active":"pending";
+  const supplierPrice=liveSupplierCost;
+  const supplierExpiry=validFutureIso(purchased.delivery?.expiryDate);
+  const profileName=String(purchased.delivery?.profileName||"").trim()||null;
+  const metadata=prebuyMetadata;
   const { error: recordError } = await service.rpc("record_tvleb_shahid_purchase_success_v2", {
     p_order_id: orderId, p_supplier_subscription_id: supplierId, p_supplier_status: supplierStatus, p_customer_phone: phone,
     p_supplier_is_full: isFull, p_supplier_price: supplierPrice, p_supplier_expiry_at: supplierExpiry,
-    p_supplier_profile_name: profileName, p_http_status: purchase.status, p_message: shortMessage(purchase.body?.message || "Purchase accepted"), p_metadata: metadata,
+    p_supplier_profile_name: profileName, p_http_status: purchase.status, p_message: "Purchase accepted", p_metadata: metadata,
   });
   if (recordError) {
     await markAmbiguous(service, orderId, `Supplier purchase succeeded but Subly could not record its link: ${shortMessage(recordError.message)}`, purchase.status);
@@ -352,52 +309,12 @@ async function pollPending(service: any) {
   if (error) throw error;
   const pending = Array.isArray(links) ? links : [];
   if (!pending.length) return { ok: true, checked: 0, delivered: 0 };
-  const groups = new Map<string, any[]>();
-  for (const link of pending) {
-    const supplierId = String(link?.supplier_subscription_id || "");
-    if (!supplierId) continue;
-    if (!groups.has(supplierId)) groups.set(supplierId, []);
-    groups.get(supplierId)!.push(link);
+  let checked=0,delivered=0;
+  for(const link of pending){
+    const result=await resolveAfterPurchase(service,baseUrl,apiKey,link.order_id,String(link.supplier_subscription_id),link.customer_phone,link.supplier_is_full===true,link.supplier_price,link.metadata);
+    checked++; if(result.delivered) delivered++;
   }
-  let checked = 0, delivered = 0;
-  for (const [supplierId, group] of groups) {
-    const result = await supplierRequest(baseUrl, apiKey, "GET", `/api/v1/shahid/subscription/${encodeURIComponent(supplierId)}`);
-    checked++;
-    if (result.networkError || result.status !== 200 || result.body?.success !== true || !Array.isArray(result.body?.data)) {
-      const errorText = supplierErrorMessage(result.body, result.error || `Supplier status check returned ${result.status ?? "network error"}`);
-      for (const link of group) {
-        const attempts = Number(link?.check_attempts || 0);
-        await recordPoll(service, link.order_id, "pending", result.status, null, null, errorText, result.status === 429 ? 120 : nextPollSeconds(attempts));
-        if (attempts === 9) await addIncident(service, link.order_id, "warning", "pending_status_delayed", "Shahid purchase is still pending after repeated supplier checks.", { supplierId });
-      }
-      continue;
-    }
-    for (const link of group) {
-      const attempts = Number(link?.check_attempts || 0);
-      const choice = chooseCustomerProfile(result.body.data, link.customer_phone, supplierId, link.metadata || {}, link.supplier_is_full === true);
-      const matched = choice.match;
-      if (!matched) {
-        await recordPoll(service, link.order_id, "pending", result.status, null, null, choice.reason, nextPollSeconds(attempts));
-        if (attempts === 9) await addIncident(service, link.order_id, "warning", "pending_profile_not_unique", "Supplier account is visible, but Subly is still waiting for the uniquely identifiable Shahid profile for this queued order.", { supplierId, matchReason: choice.reason });
-        continue;
-      }
-      const status = String(matched?.status || "pending").toLowerCase();
-      const expiryAt = validFutureIso(matched?.expiryDate);
-      if (status === "expired") {
-        await recordPoll(service, link.order_id, "expired", result.status, matched?.profileName || null, expiryAt, "Supplier returned expired status", 300);
-        await addIncident(service, link.order_id, "critical", "pending_purchase_became_expired", "A charged Shahid purchase became expired before Subly could deliver it.", { supplierId });
-        continue;
-      }
-      if (status !== "active" && status !== "near_expiry") {
-        await recordPoll(service, link.order_id, "pending", result.status, matched?.profileName || null, expiryAt, null, nextPollSeconds(attempts));
-        continue;
-      }
-      const delivery = await deliverProfile(service, link.order_id, supplierId, link.supplier_is_full === true, matched, null);
-      if (delivery.delivered) delivered++;
-      else await recordPoll(service, link.order_id, "pending", result.status, matched?.profileName || null, expiryAt, delivery.reason, nextPollSeconds(attempts));
-    }
-  }
-  return { ok: true, checked, delivered, pending: pending.length };
+  return {ok:true,checked,delivered,pending:pending.length};
 }
 
 Deno.serve(async (req: Request) => {

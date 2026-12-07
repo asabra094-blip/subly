@@ -2,7 +2,7 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
 const PROVIDER = "tvleb_shahid";
-const DEFAULT_BASE_URL = "https://shahid.tvleb.com";
+const DEFAULT_BASE_URL = "https://reseller.tvleb.net/v1";
 const ALLOWED_TYPES = new Set(["1-month", "3-month", "1-year"]);
 const ALLOWED_ORIGINS = new Set([
   "https://sublylb.com",
@@ -90,19 +90,15 @@ async function supplierConfig(service: any) {
   };
 }
 
-async function supplierApiKey(service: any) {
-  const { data, error } = await service.rpc("get_tvleb_shahid_api_key");
-  if (error) throw error;
-  return String(data || "").trim();
-}
+async function supplierApiKey(_service: any) { return String(Deno.env.get("TVLEB_RESELLER_API_KEY")||"").trim(); }
 
 async function supplierGet(baseUrl: string, path: string, apiKey: string) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10000);
   try {
-    const response = await fetch(`${baseUrl.replace(/\/$/, "")}${path}`, {
+    const response = await fetch(`${DEFAULT_BASE_URL}${path}`, {
       method: "GET",
-      headers: { "x-api-key": apiKey, accept: "application/json" },
+      headers: { "Authorization": `Bearer ${apiKey}`, accept: "application/json" },
       signal: controller.signal,
     });
     let body: any = null;
@@ -266,141 +262,19 @@ Deno.serve(async (req: Request) => {
 
     if (action === "types") {
       if (!apiKey) return json(req, { ok: false, error: "TV Leb Shahid API key is not configured" }, 503);
-      const result = await supplierGet(config.base_url || DEFAULT_BASE_URL, "/api/v1/shahid/types", apiKey);
+      const result = await supplierGet(config.base_url || DEFAULT_BASE_URL, "/catalog?service=shahid", apiKey);
       return json(req, { ok: result.status >= 200 && result.status < 300, supplierStatus: result.status, supplier: result.body }, result.status);
     }
 
     if (action === "subscriptions") {
-      if (!apiKey) return json(req, { ok: false, error: "TV Leb Shahid API key is not configured" }, 503);
-      const page = Math.max(1, Math.floor(Number(body?.page) || 1));
-      const pageSize = Math.min(50, Math.max(1, Math.floor(Number(body?.pageSize) || 20)));
-      const searchKey = String(body?.searchKey || "").trim().slice(0, 120);
-      const params = new URLSearchParams({ page: String(page), pageSize: String(pageSize) });
-      if (searchKey) params.set("searchKey", searchKey);
-      const result = await supplierGet(config.base_url || DEFAULT_BASE_URL, `/api/v1/shahid/subscriptions?${params.toString()}`, apiKey);
-      return json(req, { ok: result.status >= 200 && result.status < 300, supplierStatus: result.status, supplier: safeSubscriptionsResponse(result.body) }, result.status);
+      if (!apiKey) return json(req,{ok:false,error:"Supplier key not configured"},503);
+      const limit=Math.min(50,Math.max(1,Math.floor(Number(body?.pageSize)||20)));
+      const cursor=typeof body?.cursor==="string"? "&cursor="+encodeURIComponent(body.cursor):"";
+      const result=await supplierGet(DEFAULT_BASE_URL,"/orders?limit="+limit+cursor,apiKey);
+      const rows=Array.isArray(result.body?.data)?result.body.data.filter((v:any)=>v.service==="shahid").map((v:any)=>({id:v.id,status:v.status,planSlug:v.planSlug,price:v.price,createdAt:v.createdAt})): [];
+      return json(req,{ok:result.status===200,supplierStatus:result.status,supplier:{success:result.status===200,data:{subscriptions:rows,nextCursor:result.body?.nextCursor??null}}},result.status);
     }
-
-    if (action === "inspect_order") {
-      if (!apiKey) return json(req, { ok: false, error: "TV Leb Shahid API key is not configured" }, 503);
-      const ctx: any = await loadRecoveryContext(service, String(body?.orderId || ""));
-      if (ctx.error) return json(req, { ok: false, error: ctx.error }, 400);
-      const lookup = await supplierRowsForPhone(config.base_url || DEFAULT_BASE_URL, apiKey, ctx.phone);
-      if (!lookup.ok) return json(req, { ok: false, error: lookup.error, supplierStatus: lookup.status }, lookup.status || 502);
-      return json(req, {
-        ok: true,
-        order: { id: ctx.order.id, subscriptionCode: ctx.order.subscription_code, status: ctx.order.status },
-        guard: {
-          state: ctx.guard.state,
-          ambiguousAt: ctx.guard.ambiguous_at,
-          baselineCount: Array.isArray(ctx.guard?.prebuy_metadata?.profileBaseline) ? ctx.guard.prebuy_metadata.profileBaseline.length : 0,
-          baselineCapturedAt: ctx.guard?.prebuy_metadata?.baselineCapturedAt || null,
-        },
-        reseller: { name: ctx.reseller.business_name || ctx.reseller.username, phone: ctx.phone },
-        supplier: lookup.rows.map(safeRow),
-      });
-    }
-
-    if (action === "recover_unknown") {
-      if (!apiKey) return json(req, { ok: false, error: "TV Leb Shahid API key is not configured" }, 503);
-      const orderId = String(body?.orderId || "").trim();
-      const supplierId = String(body?.supplierSubscriptionId || "").trim();
-      const requestedProfile = String(body?.profileName || "").trim();
-      if (!orderId || !supplierId) return json(req, { ok: false, error: "orderId and supplierSubscriptionId are required" }, 400);
-      const ctx: any = await loadRecoveryContext(service, orderId);
-      if (ctx.error) return json(req, { ok: false, error: ctx.error }, 400);
-      if (ctx.order.status !== "processing" || ctx.guard.state !== "unknown") return json(req, { ok: false, error: "This order is not waiting for unknown-purchase recovery" }, 409);
-
-      const result = await supplierGet(config.base_url || DEFAULT_BASE_URL, `/api/v1/shahid/subscription/${encodeURIComponent(supplierId)}`, apiKey);
-      if (result.status !== 200 || result.body?.success !== true || !Array.isArray(result.body?.data)) {
-        return json(req, { ok: false, error: result.body?.message || "Supplier subscription could not be read", supplierStatus: result.status }, result.status || 502);
-      }
-      const choice = chooseRecoveryProfile(result.body.data, ctx, supplierId, requestedProfile);
-      if (!choice.match) {
-        return json(req, { ok: false, needsProfileSelection: true, error: choice.reason, candidates: choice.candidates.map(safeRow) }, 409);
-      }
-      const matched = choice.match;
-      const status = normText(matched?.status) || "pending";
-      const supplierPrice = Number(matched?.price);
-      const expiryAt = validFutureIso(matched?.expiryDate);
-      const metadata = {
-        recoveryReason: choice.reason,
-        expectedProfileName: String(matched?.profileName || "").trim() || null,
-        expectedEmail: String(matched?.email || "").trim() || null,
-      };
-      const { error: linkError } = await service.rpc("service_recover_tvleb_shahid_unknown_link", {
-        p_order_id: orderId,
-        p_supplier_subscription_id: supplierId,
-        p_supplier_status: status,
-        p_customer_phone: ctx.phone,
-        p_supplier_is_full: ctx.mapping.supplier_is_full === true,
-        p_supplier_price: Number.isFinite(supplierPrice) ? supplierPrice : null,
-        p_supplier_expiry_at: expiryAt,
-        p_supplier_profile_name: String(matched?.profileName || "").trim() || null,
-        p_http_status: result.status,
-        p_metadata: metadata,
-      });
-      if (linkError) throw linkError;
-
-      let delivered = false;
-      let deliveryError: string | null = null;
-      if (["active", "near_expiry"].includes(status)) {
-        const account = String(matched?.email || "").trim();
-        const password = String(matched?.password || "").trim();
-        const profile = String(matched?.profileName || "").trim();
-        if (account && password && expiryAt && (ctx.mapping.supplier_is_full === true || profile)) {
-          const { error } = await service.rpc("deliver_tvleb_shahid_order", {
-            p_order_id: orderId,
-            p_supplier_subscription_id: supplierId,
-            p_account: account,
-            p_password: password,
-            p_profile: ctx.mapping.supplier_is_full === true ? null : profile,
-            p_expiry_at: expiryAt,
-            p_supplier_price: Number.isFinite(supplierPrice) ? supplierPrice : null,
-          });
-          if (error) deliveryError = error.message;
-          else delivered = true;
-        }
-      }
-      return json(req, { ok: true, recovered: true, delivered, pending: !delivered, deliveryError, supplier: safeRow(matched) });
-    }
-
-    if (action === "confirm_not_purchased") {
-      if (!apiKey) return json(req, { ok: false, error: "TV Leb Shahid API key is not configured" }, 503);
-      if (String(body?.confirmation || "").trim().toUpperCase() !== "REFUND") return json(req, { ok: false, error: "Type REFUND to confirm" }, 400);
-      if (body?.manualVerified !== true) return json(req, { ok: false, needsManualVerification: true, error: "Check OStories manually and tick the verification checkbox before refunding an ambiguous purchase." }, 409);
-
-      const orderId = String(body?.orderId || "").trim();
-      const ctx: any = await loadRecoveryContext(service, orderId);
-      if (ctx.error) return json(req, { ok: false, error: ctx.error }, 400);
-      if (ctx.order.status !== "processing" || ctx.guard.state !== "unknown") return json(req, { ok: false, error: "This order is not waiting for unknown-purchase recovery" }, 409);
-      const lookup = await supplierRowsForPhone(config.base_url || DEFAULT_BASE_URL, apiKey, ctx.phone);
-      if (!lookup.ok) return json(req, { ok: false, error: "Supplier verification failed. Refund is blocked until OStories can be checked safely." }, 502);
-
-      const baseline = Array.isArray(ctx.guard?.prebuy_metadata?.profileBaseline) ? ctx.guard.prebuy_metadata.profileBaseline : [];
-      const baselineCaptured = Boolean(ctx.guard?.prebuy_metadata?.baselineCapturedAt);
-      if (baselineCaptured) {
-        const baselineSet = new Set(baseline.map((row: any) => profileFingerprint(row?.id, row)));
-        const currentSet = new Set(lookup.rows.map((row: any) => profileFingerprint(row?.id, row)));
-        const newRows = lookup.rows.filter((row: any) => !baselineSet.has(profileFingerprint(row?.id, row)));
-        const missingBaselineRows = baseline.filter((row: any) => !currentSet.has(profileFingerprint(row?.id, row)));
-        if (newRows.length) {
-          return json(req, { ok: false, possiblePurchaseFound: true, error: "A supplier subscription/profile exists that was not in the pre-purchase baseline. Refund blocked.", candidates: newRows.map(safeRow) }, 409);
-        }
-        if (missingBaselineRows.length) {
-          return json(req, { ok: false, supplierDataChanged: true, error: "OStories no longer matches the saved pre-purchase baseline. Refund blocked because the supplier result is inconsistent." }, 409);
-        }
-      }
-
-      const { data, error } = await service.rpc("service_refund_tvleb_shahid_unknown_purchase", {
-        p_order_id: orderId,
-        p_reason: baselineCaptured
-          ? "Admin manually verified OStories and supplier data exactly matched the saved pre-purchase baseline"
-          : "Admin manually verified OStories; no saved baseline was available for this ambiguous purchase",
-      });
-      if (error) return json(req, { ok: false, error: error.message }, 409);
-      return json(req, { ok: true, refunded: true, result: data });
-    }
+    if (["inspect_order","recover_unknown","confirm_not_purchased"].includes(action)) return json(req,{ok:false,error:"Automatic legacy recovery is blocked during API migration. Reconcile in TVLEB portal; do not retry or refund an uncertain purchase."},409);
 
     if (action === "preview") {
       const preview = await buildPreview(service, String(body?.productId || ""), String(body?.customerId || ""));
